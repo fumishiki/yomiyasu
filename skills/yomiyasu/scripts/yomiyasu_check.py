@@ -1527,6 +1527,44 @@ def _child_result(status: str, code: int | None, stdout: bytes | None, stderr: s
     return (status, code, stdout, stderr[:_STDERR_LIMIT], int((time.monotonic() - started) * 1000), error)
 
 
+class _RoutedStream(object):
+    """標準出力と標準エラーの代理。スレッドごとに書き込み先を振り分ける。
+
+    ツールのスレッドの書き込みはそのツールのバッファへ、それ以外は元の流れへ送る。
+    timeout で残ったスレッドが、差し替えを戻した後の元の流れへ書き込むのを防ぐ。"""
+
+    def __init__(self, real: io.TextIOBase) -> None:
+        self._real = real
+        self._buffers: dict[int, io.StringIO] = {}
+        self._lock = threading.Lock()
+
+    def attach(self, buffer: io.StringIO) -> None:
+        with self._lock:
+            self._buffers[threading.get_ident()] = buffer
+
+    def detach(self) -> None:
+        with self._lock:
+            self._buffers.pop(threading.get_ident(), None)
+
+    def busy(self) -> bool:
+        with self._lock:
+            return bool(self._buffers)
+
+    def _target(self) -> io.TextIOBase:
+        with self._lock:
+            buffer = self._buffers.get(threading.get_ident())
+        return self._real if buffer is None else buffer
+
+    def write(self, text: str) -> int:
+        return self._target().write(text)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._target(), name)
+
+
 class _Children(object):
     """lint と diff を同一プロセスで順に動かす。返す組は元の子プロセス版と同じ。
     並行実行はしない。timeout はスレッドの join で確かめ、超過したツールは daemon のまま残して
@@ -1539,6 +1577,7 @@ class _Children(object):
         self.stopped = False
         self.commands: OrderedDict[str, list[str]] = OrderedDict()
         self.results: dict[str, ChildResult] = {}
+        self._threads: list[threading.Thread] = []
 
     def start(self, name: str, command: list[str]) -> None:
         self.commands[name] = command
@@ -1549,7 +1588,17 @@ class _Children(object):
     def wait(self) -> dict[str, ChildResult]:
         for name, command in self.commands.items():
             self.results[name] = self._run_one(command)
+        self._restore_streams()
         return self.results
+
+    def _restore_streams(self) -> None:
+        # 残っているツールのスレッドがある間は代理を残す（書き込みの振り分けが要るため）
+        if any(thread.is_alive() for thread in self._threads):
+            return
+        for name in ("stdout", "stderr"):
+            stream = getattr(sys, name)
+            if isinstance(stream, _RoutedStream) and not stream.busy():
+                setattr(sys, name, stream._real)
 
     def _run_one(self, command: list[str]) -> ChildResult:
         started = time.monotonic()
@@ -1578,12 +1627,20 @@ class _Children(object):
         outcome: dict = {}
 
         def target() -> None:
+            for stream, buffer in ((sys.stdout, stdout_buffer), (sys.stderr, stderr_buffer)):
+                if isinstance(stream, _RoutedStream):
+                    stream.attach(buffer)
             try:
                 outcome["code"] = _invoke_tool(tool_path, argv, stderr_buffer)
             except BaseException as error:  # ツール側の例外は結果へ畳む
                 outcome["error"] = error
+            finally:
+                for stream in (sys.stdout, sys.stderr):
+                    if isinstance(stream, _RoutedStream):
+                        stream.detach()
 
         thread = threading.Thread(target=target, daemon=True)
+        self._threads.append(thread)
         with self._swapped(tool_path, argv, stdout_buffer, stderr_buffer):
             thread.start()
             while thread.is_alive():
@@ -1595,6 +1652,7 @@ class _Children(object):
             # 超過したスレッドは daemon のまま残す（プロセス終了と共に落ちる）
             self.stopped = True
             return {"timeout": True}
+        self._restore_streams()
         return outcome
 
     def _verdict(self, outcome: dict, stdout_buffer: io.StringIO, stderr_buffer: io.StringIO,
@@ -1616,12 +1674,14 @@ class _Children(object):
                  stderr_buffer: io.StringIO) -> Generator[None, None, None]:
         """実行環境（argv、標準入出力、環境変数、作業フォルダ）を実行中だけ差し替える。"""
         old_argv, old_stdin = sys.argv, sys.stdin
-        old_stdout, old_stderr = sys.stdout, sys.stderr
         old_cwd, old_environ = Path.cwd(), dict(os.environ)
+        if not isinstance(sys.stdout, _RoutedStream):
+            sys.stdout = _RoutedStream(sys.stdout)  # ty: ignore[invalid-argument-type]
+        if not isinstance(sys.stderr, _RoutedStream):
+            sys.stderr = _RoutedStream(sys.stderr)  # ty: ignore[invalid-argument-type]
         try:
             sys.argv = [tool_path] + argv
             sys.stdin = io.StringIO("")
-            sys.stdout, sys.stderr = stdout_buffer, stderr_buffer
             os.environ.clear()
             os.environ.update(self.environment)
             if self.cwd is not None:
@@ -1629,7 +1689,6 @@ class _Children(object):
             yield
         finally:
             sys.argv, sys.stdin = old_argv, old_stdin
-            sys.stdout, sys.stderr = old_stdout, old_stderr
             os.environ.clear()
             os.environ.update(old_environ)
             os.chdir(old_cwd)
